@@ -4,44 +4,69 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Task;
-use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Storage;
 
 class TaskController extends Controller
 {
     /**
-     * GET /api/tasks
-     *
-     * Menampilkan semua tugas.
+     * Menampilkan daftar tugas untuk admin atau supervisor.
      */
-    public function index(): JsonResponse
+    public function index()
     {
-        $tasks = Task::with([
+        $user = auth()->user();
+
+        $query = Task::with([
             'student.user',
             'student.company',
-        ])
-        ->latest()
-        ->get();
+        ]);
+
+        // Admin dapat melihat semua tugas.
+        if ($user->role === 'admin') {
+            return response()->json([
+                'success' => true,
+                'message' => 'Data tugas berhasil diambil.',
+                'data' => $query->latest()->get(),
+            ]);
+        }
+
+        // Supervisor hanya melihat tugas siswa dari perusahaannya.
+        if ($user->role === 'supervisor') {
+            $supervisor = $user->supervisor;
+
+            if (!$supervisor) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Data supervisor tidak ditemukan.',
+                ], 404);
+            }
+
+            $query->whereHas('student', function ($studentQuery) use ($supervisor) {
+                $studentQuery->where(
+                    'company_id',
+                    $supervisor->company_id
+                );
+            });
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Data tugas siswa berhasil diambil.',
+                'data' => $query->latest()->get(),
+            ]);
+        }
 
         return response()->json([
-            'success' => true,
-            'message' => 'Data tugas berhasil diambil.',
-            'data' => $tasks,
-        ], 200);
+            'success' => false,
+            'message' => 'Kamu tidak memiliki akses.',
+        ], 403);
     }
 
     /**
-     * GET /api/student/tasks
-     *
      * Menampilkan tugas milik siswa yang sedang login.
      */
-    public function myTasks(): JsonResponse
+    public function myTasks()
     {
-        $user = Auth::user();
-
-        $student = $user->student;
+        $student = auth()->user()->student;
 
         if (!$student) {
             return response()->json([
@@ -58,40 +83,33 @@ class TaskController extends Controller
             'success' => true,
             'message' => 'Data tugas saya berhasil diambil.',
             'data' => $tasks,
-        ], 200);
+        ]);
     }
 
     /**
-     * POST /api/tasks
-     *
-     * Siswa mengirim tugas.
+     * Mengirim tugas baru.
      */
-    public function store(Request $request): JsonResponse
+    public function store(Request $request)
     {
-        $request->validate([
+        $validated = $request->validate([
             'title' => 'required|string|max:255',
             'description' => 'nullable|string',
-            'url' => 'nullable|url',
+            'url' => 'nullable|url|max:2048',
             'file' => 'nullable|file|mimes:pdf|max:10240',
         ]);
 
-        if (!$request->filled('url') && !$request->hasFile('file')) {
+        // Harus memilih URL atau file PDF, bukan keduanya.
+        if (
+            (empty($validated['url']) && !$request->hasFile('file')) ||
+            (!empty($validated['url']) && $request->hasFile('file'))
+        ) {
             return response()->json([
                 'success' => false,
-                'message' => 'Tugas harus berupa URL atau file PDF.',
+                'message' => 'Masukkan URL atau unggah satu file PDF saja.',
             ], 422);
         }
 
-        if ($request->filled('url') && $request->hasFile('file')) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Pilih salah satu: URL atau file PDF.',
-            ], 422);
-        }
-
-        $user = Auth::user();
-
-        $student = $user->student;
+        $student = auth()->user()->student;
 
         if (!$student) {
             return response()->json([
@@ -109,11 +127,12 @@ class TaskController extends Controller
 
         $task = Task::create([
             'student_id' => $student->id,
-            'title' => $request->title,
-            'description' => $request->description,
-            'url' => $request->url,
+            'title' => $validated['title'],
+            'description' => $validated['description'] ?? null,
+            'url' => $validated['url'] ?? null,
             'file' => $filePath,
             'status' => 'pending',
+            'supervisor_note' => null,
         ]);
 
         return response()->json([
@@ -124,80 +143,128 @@ class TaskController extends Controller
     }
 
     /**
-     * GET /api/tasks/{task}
-     *
-     * Detail tugas.
+     * Menampilkan detail tugas milik siswa yang login.
      */
-    public function show(Task $task): JsonResponse
+    public function show(Task $task)
     {
-        $task->load([
-            'student.user',
-            'student.company',
-        ]);
+        $student = auth()->user()->student;
+
+        if (!$student) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data siswa tidak ditemukan.',
+            ], 404);
+        }
+
+        if ((int) $task->student_id !== (int) $student->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Kamu tidak memiliki akses ke tugas ini.',
+            ], 403);
+        }
 
         return response()->json([
             'success' => true,
             'message' => 'Detail tugas berhasil diambil.',
-            'data' => $task,
-        ], 200);
+            'data' => $task->load([
+                'student.user',
+                'student.company',
+            ]),
+        ]);
     }
 
     /**
-     * PUT /api/tasks/{task}
-     *
-     * Update tugas.
+     * Memperbarui tugas milik siswa yang login.
      */
-    public function update(Request $request, Task $task): JsonResponse
+    public function update(Request $request, Task $task)
     {
-        $request->validate([
+        $student = auth()->user()->student;
+
+        if (!$student) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data siswa tidak ditemukan.',
+            ], 404);
+        }
+
+        if ((int) $task->student_id !== (int) $student->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Kamu tidak memiliki akses untuk mengubah tugas ini.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
             'title' => 'sometimes|required|string|max:255',
-            'description' => 'nullable|string',
-            'url' => 'nullable|url',
-            'file' => 'nullable|file|mimes:pdf|max:10240',
+            'description' => 'sometimes|nullable|string',
+            'url' => 'sometimes|nullable|url|max:2048',
+            'file' => 'sometimes|nullable|file|mimes:pdf|max:10240',
         ]);
+
+        if (
+            $request->hasFile('file') &&
+            !empty($validated['url'])
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gunakan URL atau file PDF, jangan keduanya.',
+            ], 422);
+        }
 
         if ($request->hasFile('file')) {
             if ($task->file) {
                 Storage::disk('public')->delete($task->file);
             }
 
-            $task->file = $request->file('file')
+            $validated['file'] = $request->file('file')
                 ->store('tasks', 'public');
 
-            $task->url = null;
-        } elseif ($request->filled('url')) {
+            $validated['url'] = null;
+        } elseif (
+            array_key_exists('url', $validated) &&
+            !empty($validated['url'])
+        ) {
             if ($task->file) {
                 Storage::disk('public')->delete($task->file);
             }
 
-            $task->file = null;
-            $task->url = $request->url;
+            $validated['file'] = null;
         }
 
-        if ($request->has('title')) {
-            $task->title = $request->title;
-        }
+        // Tugas yang diubah harus diperiksa ulang oleh supervisor.
+        $validated['status'] = 'pending';
+        $validated['supervisor_note'] = null;
 
-        if ($request->has('description')) {
-            $task->description = $request->description;
-        }
-
-        $task->save();
+        $task->update($validated);
 
         return response()->json([
             'success' => true,
-            'message' => 'Tugas berhasil diperbarui.',
-            'data' => $task,
-        ], 200);
+            'message' => 'Tugas berhasil diperbarui dan menunggu pemeriksaan ulang.',
+            'data' => $task->fresh(),
+        ]);
     }
 
     /**
-     * DELETE /api/tasks/{task}
-     *
-     * Hapus tugas.
+     * Menghapus tugas milik siswa yang login.
      */
-    public function destroy(Task $task): JsonResponse
+    public function destroy(Task $task)
     {
+        $student = auth()->user()->student;
+
+        if (!$student) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data siswa tidak ditemukan.',
+            ], 404);
+        }
+
+        if ((int) $task->student_id !== (int) $student->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Kamu tidak memiliki akses untuk menghapus tugas ini.',
+            ], 403);
+        }
+
         if ($task->file) {
             Storage::disk('public')->delete($task->file);
         }
@@ -207,32 +274,53 @@ class TaskController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Tugas berhasil dihapus.',
-        ], 200);
+        ]);
     }
 
     /**
-     * PUT /api/tasks/{task}/verify
-     *
-     * Verifikasi tugas oleh supervisor.
+     * Memverifikasi tugas siswa dari perusahaan supervisor.
      */
-    public function verify(Request $request, Task $task): JsonResponse
+    public function verify(Request $request, Task $task)
     {
-        $request->validate([
+        $validated = $request->validate([
             'status' => 'required|in:approved,rejected',
-            'supervisor_note' => 'nullable|string',
+            'supervisor_note' => 'nullable|string|max:2000',
         ]);
 
+        $supervisor = auth()->user()->supervisor;
+
+        if (!$supervisor) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data supervisor tidak ditemukan.',
+            ], 404);
+        }
+
+        $task->load('student');
+
+        if (
+            !$task->student ||
+            (int) $task->student->company_id !== (int) $supervisor->company_id
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Kamu tidak memiliki akses untuk memverifikasi tugas ini.',
+            ], 403);
+        }
+
         $task->update([
-            'status' => $request->status,
-            'supervisor_note' => $request->supervisor_note,
+            'status' => $validated['status'],
+            'supervisor_note' => $validated['supervisor_note'] ?? null,
         ]);
 
         return response()->json([
             'success' => true,
-            'message' => $request->status === 'approved'
-                ? 'Tugas berhasil disetujui.'
-                : 'Tugas berhasil ditolak.',
-            'data' => $task->fresh(),
-        ], 200);
+            'message' => 'Tugas berhasil diverifikasi.',
+            'data' => $task->fresh()->load([
+                'student.user',
+                'student.company',
+            ]),
+        ]);
     }
 }
+
